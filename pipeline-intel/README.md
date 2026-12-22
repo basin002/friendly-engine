@@ -9,6 +9,10 @@ Machine-tool pipeline × rigging work-order intelligence.
 - **`data/pipeline_by_rep_stage_2026-08-03.csv`** — the Salesforce "Pipeline by Rep & Stage"
   export the dashboard was built from.
 
+> **August 2026 snapshot.** The dashboard, roadmap and CSV in this folder are kept as they were on
+> Aug 3 and are out of date. `engine/` holds the current matching script. Refreshed results are not
+> committed, because this repository is public.
+
 ## Rebuilding with fresh data
 
 The dashboard embeds the pipeline rows as a JSON array (`const DATA = [...]` near the top of the
@@ -18,7 +22,6 @@ array. Status buckets (live / lapsed / dormant) and weighted values are computed
 
 ## Known data gaps
 
-- The comprehensive historical work-order report export **failed** on the Salesforce side (file
-  contained only an error message). Rigging cross-reference currently draws on the 8 accounts in
-  `../intel/accounts-seed.json`. Re-export as CSV to unlock multi-year history.
+- The work-order export in August failed. Job history now comes from a CSV kept in Drive plus the
+  daily Actsoft email, and `engine/` reads both.
 - Ask Actsoft for `OrderDetailsReport` as CSV rather than PDF (see `../intel/DATA-MODEL.md`).
