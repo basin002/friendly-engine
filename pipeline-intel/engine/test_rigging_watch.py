@@ -1,5 +1,5 @@
 """Made-up names only. Run: python3 -m unittest -v (from this folder)."""
-import os, tempfile, unittest
+import json, os, tempfile, unittest
 import rigging_watch as rw
 
 JOB = '''General information
@@ -36,6 +36,17 @@ class Watch(unittest.TestCase):
             r = rw.main(args)
             self.assertTrue(rw.read_text(os.path.join(t, "r.md")).startswith("# Rigging watch"))
             return r
+
+    def service(self, orders, jobs=(), pipeline=""):
+        """orders: (account, id, date, machine, subject, hours, note)"""
+        rows = [{"Account.Name": a, "WorkOrderNumber": f"0000{i}", "StartDate": d, "Machine_Model__c": m, "Subject": s, "Total_Service_Hours__c": h,
+                 "Status": "Closed", "Service_Peformed_Additional_Visits__c": n} for a, i, d, m, s, h, n in orders]
+        with tempfile.TemporaryDirectory() as t:
+            p = os.path.join(t, "orders.json")
+            with open(p, "w") as f:
+                json.dump(rows, f)
+            r = self.run_watch(list(jobs) or [job("VOLE CO", "1", "x")], pipeline, pipeline, ("--service", p))
+        return r, {(s["signal"], s["account"]): s for s in r["service"]}
 
     def sig(self, r):
         return {f["customer"]: f["signal"] for f in r["signals"]}
@@ -81,6 +92,38 @@ class Watch(unittest.TestCase):
                            ("CENTRAL TOOL", "CENTRAL TOOL - EXAMPLEVILLE", "fuzzy"), ("Q-TEK", "Z-TEK INTERNATIONAL", None),
                            ("TRUE NORTH TOOL", "True Position Mfg", None), ("ZEBRA WORKS", "ZEBRA TOOL", "fuzzy")]:
             self.assertEqual(rw.match(a, b), want, (a, b))
+
+    def test_stopped_calling_then_bought_another_brand(self):
+        orders = [("Zebra Works, Inc.", 1, "2024-02-26", "L5000", "Install of new machine", "31", "Installed"),
+                  ("Zebra Works, Inc.", 2, "2024-04-23", "L5000", "turret", "6", "<p>loaded ladder.</p>\nturret problem came back.")]
+        _, s = self.service(orders, [job("ZEBRA WORKS", "9", "Offload Okuma from a road truck", d="3/2/2025")])
+        lead = s["stopped-calling-and-buying", "Zebra Works, Inc."]
+        self.assertEqual((lead["quote"], lead["hours"], lead["arrivals"][0]["job"]), ("turret problem came back.", 37, "9"))
+        # still calling under a second account name: not lost
+        _, s = self.service(orders + [("Zebra Works (Exampleville)", 3, "2026-11-02", "L5000", "belt", "1", "ok")],
+                            [job("ZEBRA WORKS", "9", "Offload Okuma from a road truck", d="3/2/2025")])
+        self.assertEqual(s, {})
+
+    def test_generic_names_are_not_one_customer(self):
+        self.assertFalse(rw.same("Precision Machine & Zebra", "PRECISION MACHINE YAK"))
+        self.assertTrue(rw.same("Zebra Works, Inc.", "Zebra Works (Exampleville)"))
+
+    def test_repeat_repair_counts_one_machine_and_shows_open_deal(self):
+        orders = [("Yak Mfg", 1, "2026-01-19", "TV100 S/N: 0167", "Install new spindle", "8", "done"),
+                  ("Yak Mfg", 2, "2026-07-14", "TV100  SN 0167", "Install new spindle", "8", "done"),
+                  ("Xenon Tool", 3, "2026-01-19", "TV100 S/N: 0001", "a", "9", "done"), ("Xenon Tool", 4, "2026-02-19", "TV100 S/N: 0002", "b", "9", "done"),
+                  ("Vole Co", 5, "2026-03-01", "A20 S/N: 0003", "Install used machine", "14", "done"), ("Vole Co", 6, "2026-03-09", "A20 S/N: 0003", "level", "4", "ok")]
+        _, s = self.service(orders, pipeline="Yak Mfg,Saw,60000.00,50,12/31/2026,,Rep,Create Quote\n")
+        self.assertEqual(list(s), [("repeat-repair", "Yak Mfg")])
+        self.assertEqual(s["repeat-repair", "Yak Mfg"]["deals"][0]["opp"], "Saw")
+
+    def test_technician_words_are_quoted_and_stale_notes_reported(self):
+        r, s = self.service([("Yak Mfg", 1, "2026-06-01", "S-JR", "alarm", "2", "- Swapped power supply.\n- Cylinder is obsolete and is no longer available."),
+                             ("Xenon Tool", 2, "2026-06-01", "S-JR", "alarm", "2", "Main spindle actuator was bad and replaced"),
+                             ("Vole Co", 3, "2026-06-01", "KF5", "noise", "5", "Spindle needs replacement.\nInstalled new spindle.")])
+        self.assertEqual(list(s), [("tech-note", "Yak Mfg")])
+        self.assertEqual(s["tech-note", "Yak Mfg"]["quote"], "Cylinder is obsolete and is no longer available.")
+        self.assertIn("technician notes stop at 2026-06-01", [h["problem"] for h in r["health"]])
 
 
 if __name__ == "__main__":

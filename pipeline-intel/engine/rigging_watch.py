@@ -6,19 +6,22 @@ Standard library only. Reads local files, writes a report, contacts nothing.
   python3 rigging_watch.py --feed TODAY.csv [--feed OLDER.csv ...] \
       --pipeline 2026-12-13.csv --pipeline 2026-12-20.csv \
       [--history Jobs.csv] [--accounts unified_account_index.csv] \
-      [--known names_already_tracked.txt] [--since 2025-10-01] [--today 2026-12-22] --out report
+      [--known names_already_tracked.txt] [--service work_orders.json] [--since 2025-10-01] [--today 2026-12-22] --out report
 
   --feed      Actsoft "Machine_Tool_Lead_engine.csv" email attachments, any number, any order
   --pipeline  Salesforce "Pipeline by Rep & Stage" exports, oldest first (file name = snapshot date)
   --history   full job history from Drive
   --accounts  Salesforce account index from Drive (last touch, won/lost, service calls)
   --known     one account name per line; matches are labelled "already tracked", not hidden
+  --service   Salesforce service work orders with the technicians' notes (JSON or CSV)
 
 Writes report.json and report.md. Every match is a candidate: "fuzzy" name matches must be
 checked by a person before anyone calls a customer. See README.md in this folder.
 """
 import argparse, csv, datetime as dt, io, json, os, re
 from collections import Counter, defaultdict
+
+import service_orders
 
 csv.field_size_limit(10 ** 9)
 
@@ -44,7 +47,7 @@ GENERIC = LEGAL | set(
     "METALS FAB FABRICATION USA SERVICES SERVICE SOLUTIONS TECHNOLOGIES TECHNOLOGY GROUP PLASTICS CNC MACHINERY WORKS "
     "SHOP DIE SOURCE MIDWEST MINNESOTA NORTH AMERICA AMERICAN GENERAL CUSTOM TWIN CITY TEAM ADVANCED UNITED NORTHERN "
     "CENTRAL WISCONSIN DESIGN PRO CAST CASTING BROTHERS HYDRAULIC HYDRAULICS MEDICAL ALUMINUM STEEL ENTERPRISE DYNAMIC "
-    "TRI ST MAIN QUALITY TOTAL SUNRISE TRUE SPECIALTY STAMPING STAMPINGS STATE TEK".split())
+    "TRI ST MILL MID MAIN QUALITY TOTAL SUNRISE TRUE SPECIALTY STAMPING STAMPINGS STATE TEK WELDING".split())
 # A machine type with no brand on the job. Only used where a Source deal is open or has just vanished.
 UNBRANDED = re.compile(r"\b(laser|lathe|mill|press brake|machining center|new machine)\b", re.I)
 SKIP_FIELDS = re.compile(r"Originator|Arrival|Outgoing Freight|Access Type|Door Size|Additional Work|Number of Machines|PPE", re.I)
@@ -82,6 +85,11 @@ def match(a, b):
         return "fuzzy" if dx[0] == dy[0] else None
     n = min(3, max(len(x), len(y)))
     return "fuzzy" if not dx and not dy and n > 1 and x[:n] == y[:n] else None
+
+
+def same(a, b):
+    """Two account names for one customer: they must share a word that is not generic."""
+    return bool(match(a, b) and set(words(a)) & set(words(b)) - GENERIC)
 
 
 def best(name, rows, key):
@@ -160,6 +168,17 @@ def brands(text, names):
     return [b for b in names if re.search(rf"\b{re.escape(b)}\b", text.upper())]
 
 
+def arrived(job, allow_unbranded=False):
+    """Brands of another seller's machines this job put on the customer's floor."""
+    text = ". ".join(s for s in re.split(r"[.;\n]", job["scope"] + ". " + job["crew"]) if not NOT_ARRIVING.search(s))
+    if OUR_SALE.search(text) or not (ARRIVES.search(text) or job["service"].startswith("Incoming")):
+        return []
+    b = brands(text, THEIRS)
+    if not b and allow_unbranded and not brands(text, OURS) and UNBRANDED.search(text):
+        b = ["brand not on job"]
+    return b
+
+
 def pipeline_moves(snaps):
     """Week by week: which deals appeared, vanished or changed."""
     moves = []
@@ -210,15 +229,7 @@ def build(a):
         js.sort(key=lambda j: j["date"])
         kind, deals = best(customer, latest, "account")
         _, gone = best(customer, [m for m in moves if m["kind"] == "gone"], "account")
-        came = []
-        for j in js:
-            text = ". ".join(s for s in re.split(r"[.;\n]", j["scope"] + ". " + j["crew"]) if not NOT_ARRIVING.search(s))
-            if not OUR_SALE.search(text) and (ARRIVES.search(text) or j["service"].startswith("Incoming")):
-                b = brands(text, THEIRS)
-                if not b and (deals or gone) and not brands(text, OURS) and UNBRANDED.search(text):
-                    b = ["brand not on job"]
-                if b:
-                    came.append((j, b))
+        came = [(j, b) for j in js for b in [arrived(j, bool(deals or gone))] if b]
         # Whole scrap/removal jobs only; LEAVES also catches machines handed to Source.
         left = [j for j in js if LEAVES.search(j["scope"])]
         if not came and not left:
@@ -258,9 +269,19 @@ def build(a):
                               won=r["Won deals"], lost=r["Lost deals"], last_touch=r["Latest recorded touch"],
                               tracked=bool(best(r["Account or plant"], known, "n")[1])))
     quiet.sort(key=lambda q: (q["tracked"], -q["calls_this_year"]))
+    service = []
+    if a.service:
+        orders = [o for o in service_orders.load(a.service) if not NOT_CUSTOMERS.search(o["account"])]
+        newest = orders[-1]["date"] if orders else "never"
+        stale = not orders or newest < (dt.date.fromisoformat(today) - dt.timedelta(days=10)).isoformat()
+        health.append(dict(file=os.path.basename(a.service), jobs=len(orders), truncated=None,
+                           problem=f"technician notes stop at {newest}" if stale else None))
+        placed = [dict(customer=j["customer"], job=j["id"], date=j["date"], brands=b) for j in jobs.values()
+                  if j["status"] != "Cancelled" and j["date"] <= today and not NOT_CUSTOMERS.search(j["customer"]) for b in [arrived(j)] if b]
+        service = service_orders.leads(orders, today, same, best, latest, known, sorted(placed, key=lambda p: p["date"]))
     late = [d for d in latest if d["close"] and d["close"] < today]
     return dict(today=today, health=health, jobs=len(jobs), pipeline=dict(deals=len(latest), total=sum(d["amount"] or 0 for d in latest),
-                past_close=len(late), past_close_total=sum(d["amount"] or 0 for d in late)), moves=moves, signals=found, service_quiet=quiet)
+                past_close=len(late), past_close_total=sum(d["amount"] or 0 for d in late)), moves=moves, signals=found, service_quiet=quiet, service=service)
 
 
 def to_markdown(r):
@@ -287,6 +308,7 @@ def to_markdown(r):
         o.append("")
     o += [f"## service-quiet ({len(r['service_quiet'])})", ""]
     o += [f"- {'[tracked] ' if q['tracked'] else ''}**{q['account']}** | {q['calls_this_year']} calls this year, {q['calls_ever']} ever | last touch {q['last_touch'] or 'none'}" for q in r["service_quiet"]]
+    o += ["", service_orders.to_markdown(r["service"])]
     return "\n".join(o) + "\n"
 
 
@@ -294,7 +316,7 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for flag in ("--feed", "--pipeline"):
         ap.add_argument(flag, action="append", default=[], required=True)
-    for flag in ("--history", "--accounts", "--known", "--today"):
+    for flag in ("--history", "--accounts", "--known", "--service", "--today"):
         ap.add_argument(flag)
     ap.add_argument("--since", default=(dt.date.today() - dt.timedelta(days=450)).isoformat())
     ap.add_argument("--out", required=True)
@@ -303,7 +325,7 @@ def main(argv=None):
     for ext, text in ((".json", json.dumps(r, indent=1)), (".md", to_markdown(r))):
         with open(a.out + ext, "w", encoding="utf-8") as f:
             f.write(text)
-    print(f"{len(r['signals'])} signals, {len(r['moves'])} pipeline moves, {sum(bool(h['problem']) for h in r['health'])} feed problems -> {a.out}.md")
+    print(f"{len(r['signals'])} signals, {len(r['service'])} service leads, {len(r['moves'])} pipeline moves, {sum(bool(h['problem']) for h in r['health'])} feed problems -> {a.out}.md")
     return r
 
 
